@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Process the ready ticket queue using the planned SDLC orchestrator.
+
+Options:
+  -q          Run until the queue is empty
+  -n <count>  Stop after this many iterations (can be combined with -q or -t)
+  -t <dur>    Stop after this duration, e.g. 30m, 2h, 90s (can be combined with -q or -n)
+  -h          Show this help message
+
+Examples:
+  $(basename "$0") -q             # run until queue is empty
+  $(basename "$0") -q -n 3        # run at most 3 tickets
+  $(basename "$0") -q -t 2h       # run for at most 2 hours
+  $(basename "$0") -n 1           # run exactly one ticket
+EOF
+  exit 0
+}
+
+parse_duration() {
+  local d=$1
+  case $d in
+    *h) echo $(( ${d%h} * 3600 )) ;;
+    *m) echo $(( ${d%m} * 60 )) ;;
+    *s) echo $(( ${d%s} )) ;;
+    *)  echo "$d" ;;
+  esac
+}
+
+MAX_ITERATIONS=0  # 0 = unlimited
+MAX_SECONDS=0     # 0 = unlimited
+MAX_DURATION_STR=""
+RUN=false
+
+[ $# -eq 0 ] && usage
+
+while getopts "qn:t:h" opt; do
+  case $opt in
+    q) RUN=true ;;
+    n) RUN=true; MAX_ITERATIONS=$OPTARG ;;
+    t) RUN=true; MAX_DURATION_STR=$OPTARG; MAX_SECONDS=$(parse_duration "$OPTARG") ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+START_TIME=$(date +%s)
+ITERATION=0
+
+while true; do
+  ITERATION=$(( ITERATION + 1 ))
+
+  if [ "$MAX_ITERATIONS" -gt 0 ] && [ "$ITERATION" -gt "$MAX_ITERATIONS" ]; then
+    log "Reached maximum iterations ($MAX_ITERATIONS). Exiting."
+    exit 0
+  fi
+
+  if [ "$MAX_SECONDS" -gt 0 ]; then
+    ELAPSED=$(( $(date +%s) - START_TIME ))
+    if [ "$ELAPSED" -ge "$MAX_SECONDS" ]; then
+      log "Reached maximum duration ($MAX_DURATION_STR). Exiting."
+      exit 0
+    fi
+  fi
+
+  git checkout main &>/dev/null && git pull &>/dev/null
+
+  # Stage 1: select the next actionable issue
+  log "Checking ready queue... (iteration $ITERATION)"
+  SELECTOR_OUTPUT=$(claude -p --agent ralph-issue-selector "Select the next issue.")
+
+  # Strip markdown fences if the model wrapped the JSON anyway
+  SELECTOR_JSON=$(echo "$SELECTOR_OUTPUT" | sed 's/^```json//;s/^```//' | grep -o '{.*}' | head -1)
+
+  TICKET_ID=$(echo "$SELECTOR_JSON" | jq -r '.ticket_id')
+  REASON=$(echo "$SELECTOR_JSON" | jq -r '.reason')
+
+  if [ "$TICKET_ID" = "NONE" ]; then
+    log "No actionable issues. Exiting."
+    exit 0
+  fi
+
+  if ! [[ "$TICKET_ID" =~ ^[0-9]+$ ]]; then
+    log "Unexpected selector response: $SELECTOR_OUTPUT" >&2
+    exit 1
+  fi
+
+  log "Selected #$TICKET_ID — $REASON"
+
+  # Stage 2: execute the planned SDLC for the selected issue
+  ORCHESTRATOR_OUTPUT=$(claude --dangerously-skip-permissions -p --agent ticket-orchestrator-planned-sdlc $TICKET_ID)
+
+  # Strip markdown fences if the model wrapped the JSON anyway
+  ORCHESTRATOR_JSON=$(echo "$ORCHESTRATOR_OUTPUT" | sed 's/^```json//;s/^```//' | grep -o '{.*}' | head -1)
+
+  O_OUTCOME=$(echo "$ORCHESTRATOR_JSON" | jq -r '.outcome')
+  O_REASON=$(echo "$ORCHESTRATOR_JSON"  | jq -r '.reason // empty')
+  O_PR=$(echo "$ORCHESTRATOR_JSON"      | jq -r '.pr // empty')
+  O_DETAILS=$(echo "$ORCHESTRATOR_JSON" | jq -r '.details')
+
+  if [ "$O_OUTCOME" = "COMPLETE" ]; then
+    log "#$TICKET_ID COMPLETE — PR #$O_PR — $O_DETAILS"
+  elif [ "$O_OUTCOME" = "HALTED" ]; then
+    log "#$TICKET_ID HALTED [$O_REASON] — $O_DETAILS"
+    exit 1
+  else
+    log "Unparseable orchestrator response for #$TICKET_ID: $ORCHESTRATOR_OUTPUT" >&2
+    exit 1
+  fi
+done
